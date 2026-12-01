@@ -1,0 +1,19 @@
+{
+  "python": "3.13.14",
+  "os": "Windows 10",
+  "machine": "AMD64",
+  "cpu_count": 8,
+  "node_hash": "a2c911c187d3",
+  "time": 1796116942.8519304,
+  "nvidia_smi": {
+    "name": "NVIDIA GeForce GTX 1050",
+    "driver": "582.66",
+    "memory": "4096 MiB",
+    "uuid_hash": "8846f03c00c6"
+  },
+  "torch": null,
+  "spawn_ok": true,
+  "io_ok": true,
+  "py_ok": true,
+  "suggested_n_workers": 8
+}

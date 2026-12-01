@@ -1,0 +1,40 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: llm-digest-worker-scaler
+  namespace: notidigest
+spec:
+  scaleTargetRef:
+    name: llm-digest-worker
+  pollingInterval: 5
+  cooldownPeriod: 120
+  minReplicaCount: 1
+  maxReplicaCount: 12
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 4
+              periodSeconds: 15
+        scaleDown:
+          stabilizationWindowSeconds: 120
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+  triggers:
+    - type: redis
+      metadata:
+        addressFromEnv: REDIS_HOST
+        listName: digest_queue
+        listLength: "10"
+        activationListLength: "1"
+    - type: redis
+      metadata:
+        addressFromEnv: REDIS_HOST
+        listName: priority_digest_queue
+        listLength: "3"
+        activationListLength: "1"

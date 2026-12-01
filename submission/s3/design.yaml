@@ -1,0 +1,82 @@
+# Section 3 · machine-readable half of the design (checked by `python run.py s3 check`).
+# Full rationale, architecture diagram, GPU/KV-cache comparison and break-even analysis are in DESIGN.md.
+app:
+  name: "AI Notification Digest Platform"
+  one_line: "Aggregates messages from Zalo, Messenger, Gmail, Telegram for office workers and shop owners, filters ~70% noise, and delivers AI summaries at scheduled slots (default 08:00) or via on-demand chatbot."
+
+load:
+  peak_rps: 30.0          # 8,000 users at 08:00 within 5-min SLO (26.67 RPS) + 3.33 RPS on-demand chatbot burst
+  peak_to_avg: 172        # 15,000 req/day = 0.174 avg RPS over 24h -> 30.0 / 0.174 ≈ 172x (scheduled thundering herd)
+  slo_p95_ms: 300000      # 5 minutes (300 s) delivery SLO for 08:00 scheduled digest; on-demand chatbot targets <= 8 s via priority queue
+  assumption_why: "100x growth from 100 to 10,000 active users/day; 80% keep default 08:00 slot (8,000 digests / 300 s SLO = 26.67 RPS) plus 0.5 on-demand chatbot summaries/user/day (~3.33 RPS peak at 08:00)."
+
+tiers:
+  - name: "api-gateway"
+    kind: "Deployment"
+    bound: "io"
+    load_share: 1.0
+    per_replica_rps: 25.0 # Async FastAPI/uvicorn pod (1 vCPU, 512 MiB RAM) for webhook ingest, cached reads & queue enqueue
+    target_util: 0.6
+    replicas_peak: 2      # ceil(30.0 * 1.0 / (25.0 * 0.6)) = ceil(2.0) = 2
+    replicas_min: 2
+    latency_s: 0.08       # 80 ms auth + Redis enqueue/cache read
+    in_flight: 2.4        # L = 30.0 * 0.08 = 2.4
+    cold_start_s: 5.0
+    scale_signal: "concurrency"
+    gpu: {type: none, per_replica: 0, sharing: none}
+
+  - name: "prefilter-worker"
+    kind: "Deployment"
+    bound: "cpu"
+    load_share: 1.0
+    per_replica_rps: 15.0 # Batched SQL fetch (fixes N+1 bug) + rule/dedupe filter removing ~70% spam
+    target_util: 0.7
+    replicas_peak: 3      # ceil(30.0 * 1.0 / (15.0 * 0.7)) = ceil(2.86) = 3
+    replicas_min: 1
+    latency_s: 0.12       # 120 ms: 1 batched SQL query + C-backed regex/hash dedupe
+    in_flight: 3.6        # L = 30.0 * 0.12 = 3.6
+    cold_start_s: 6.0
+    scale_signal: "queue_depth"
+    gpu: {type: none, per_replica: 0, sharing: none}
+
+  - name: "llm-digest-worker"
+    kind: "Deployment"
+    bound: "io"
+    load_share: 0.9       # ~10% of users have 0 important messages left after 70% spam filter (skip LLM call)
+    per_replica_rps: 5.0  # Async worker with asyncio.Semaphore(16) calling OpenAI API (W=3.0s -> ~5.3 RPS theoretical, 5.0 conservative)
+    target_util: 0.7
+    replicas_peak: 8      # ceil(30.0 * 0.9 / (5.0 * 0.7)) = ceil(27.0 / 3.5) = 8
+    replicas_min: 1
+    latency_s: 3.0        # 3.0 s avg OpenAI API round-trip (~1,200 input / 300 output tokens) + DB write
+    in_flight: 81.0       # L = 27.0 * 3.0 = 81.0 concurrent OpenAI API requests at peak
+    cold_start_s: 8.0
+    scale_signal: "queue_depth"
+    gpu: {type: none, per_replica: 0, sharing: none}
+
+evidence:
+  from_s1:
+    X_gpu_img_s: 11466.87708846286
+    T_cold_s: 0.2817700940004215
+  from_s2:
+    queue_policy_p95_wait_s: 1
+    cpu_policy_p95_wait_s: 104
+
+cost:
+  gpu_hour_usd: 0.0           # Direction B: OpenAI managed API (0 self-hosted GPUs; L4 self-host break-even analysed in DESIGN.md)
+  gpu_hours_per_day_min: 0.0
+  gpu_hours_per_day_peak: 0.0
+  usd_per_1k_requests: 0.57   # $0.324 OpenAI gpt-4o-mini API (post-70%-filter) + $0.245 CPU K8s/Neon DB/Redis infra
+
+failure_modes:
+  - what: "Neon PostgreSQL network transfer surge & connection exhaustion caused by N+1 queries during 08:00 burst (observed >5 GB in 2 weeks at 100 users)"
+    detect: "PostgreSQL queries_per_digest > 2, Neon egress_gb_daily > 0.5 GB/day, PgBouncer pool_wait_ms p95 > 100 ms"
+    respond: "Enforce single batched SQL query with column projection + composite index (user_id, created_at), route scheduled reads via PgBouncer + read replica, and trigger circuit breaker to fall back to Redis-cached message window if DB latency > 500 ms"
+  - what: "Worker pod OOM / swap thrashing when loading large daily message histories into Python memory (observed OOM on 1 GB RAM server patched with 2 GB swap)"
+    detect: "container_memory_working_set_bytes / limit > 80%, pod OOMKilled events > 0, digest latency p95 > 10 s"
+    respond: "Disable swap on K8s nodes, enforce hard pod memory limits (512 MiB) + per-user message cap (max 200 latest messages/window) + streaming pagination, and isolate heavy users to a dedicated dead-letter/chunked-map-reduce queue"
+  - what: "OpenAI API rate-limit (HTTP 429 RPM/TPM) or elevated latency during 08:00 thundering herd (81 concurrent calls)"
+    detect: "openai_http_429_rate > 2%, openai_latency_p95 > 8 s, digest_queue_depth > 500 for > 60 s"
+    respond: "Apply Redis distributed token-bucket pacing (RPM/TPM), exponential backoff with jitter, serve on-demand chatbot from high-priority queue ahead of scheduled batch, and failover to secondary LLM provider/model or rule-based top-5 bullet digest before breaching 5-min SLO"
+  - what: "Upstream source connector failure or webhook duplicate flood (Zalo/Telegram/Messenger/Gmail API outage or retry storm)"
+    detect: "connector_error_rate > 5% per source, duplicate_message_ratio > 10%, source_sync_lag_s > 600"
+    respond: "Idempotent upsert keyed by (source, external_msg_id) to prevent duplicate summaries, isolate connectors per source queue, and annotate user digest clearly ('Gmail temporarily delayed') rather than blocking summaries from healthy sources"

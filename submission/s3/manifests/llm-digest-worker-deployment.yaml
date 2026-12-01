@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-digest-worker
+  namespace: notidigest
+  labels:
+    app: llm-digest-worker
+    tier: llm-serving
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-digest-worker
+  template:
+    metadata:
+      labels:
+        app: llm-digest-worker
+        tier: llm-serving
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: worker
+          image: registry.example.com/notidigest/llm-digest-worker:1.0.0
+          ports:
+            - name: health
+              containerPort: 8081
+          env:
+            - name: CONCURRENCY_LIMIT
+              value: "16"
+            - name: OPENAI_MODEL
+              value: "gpt-4o-mini"
+            - name: MAX_MESSAGES_PER_DIGEST
+              value: "200"
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: notidigest-secrets
+                  key: redis_url
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: notidigest-secrets
+                  key: database_url
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: notidigest-secrets
+                  key: openai_api_key
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          # Passes only after Redis queue, DB pool and OpenAI client config are verified ready
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            failureThreshold: 3

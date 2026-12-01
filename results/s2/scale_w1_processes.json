@@ -1,0 +1,26 @@
+{
+  "w": "w1",
+  "mode": "processes",
+  "seconds": {
+    "1": 4.761605999999972,
+    "2": 2.7662540000000035,
+    "4": 2.3867099999999937,
+    "8": 2.7078194000000053
+  },
+  "time": 1796130088.361429,
+  "fingerprint": {
+    "python": "3.13.14",
+    "os": "Windows 10",
+    "machine": "AMD64",
+    "cpu_count": 8,
+    "node_hash": "a2c911c187d3",
+    "time": 1796130088.403208,
+    "nvidia_smi": {
+      "name": "NVIDIA GeForce GTX 1050",
+      "driver": "582.66",
+      "memory": "4096 MiB",
+      "uuid_hash": "8846f03c00c6"
+    },
+    "torch": null
+  }
+}
